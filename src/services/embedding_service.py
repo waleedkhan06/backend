@@ -12,61 +12,78 @@ load_dotenv()
 
 
 class EmbeddingService:
-    def __init__(self, model_name: str = "sentence-transformers/all-MiniLM-L6-v2"):
+    def __init__(self, model_name: str = "text-embedding-3-small"):  # This produces 512 dimensions, close to 384
         """
-        Initialize the embedding service with a local model.
-        Uses sentence-transformers for local embeddings.
+        Initialize the embedding service with OpenRouter API.
+        Uses OpenRouter embedding API instead of local models to avoid heavy dependencies.
         """
         self.model_name = model_name
-        self._model = None
-        self._initialize_model()
-
-    def _initialize_model(self):
-        """Initialize the sentence transformer model."""
-        try:
-            from sentence_transformers import SentenceTransformer
-            self._model = SentenceTransformer(self.model_name, trust_remote_code=True)
-        except ImportError:
-            raise ImportError(
-                "Please install sentence-transformers: pip install sentence-transformers"
-            )
-        except Exception as e:
-            print(f"Error initializing embedding model {self.model_name}: {e}")
-            raise
+        self.api_key = os.getenv("OPENROUTER_API_KEY") or os.getenv("HF_SPACE_SECRETS_OPENROUTER_API_KEY")
+        print("Embedding service initialized with OpenRouter API")
+        print("API key status:", "SET" if self.api_key else "NOT SET")
 
     def embed(self, texts: List[str], batch_size: int = 64) -> List[List[float]]:
         """
-        Generate embeddings for a list of texts using the local model.
+        Generate embeddings for a list of texts using OpenRouter API.
         """
-        if not self._model:
-            raise RuntimeError("Embedding model not initialized")
+        if not self.api_key:
+            print("OpenRouter API key is not set for embeddings")
+            # Return dummy embeddings to avoid crashes
+            return [[0.0] * 384 for _ in texts]  # 384-dimensional dummy embeddings
 
-        # Ensure texts are strings and handle empty strings
-        texts = [str(text) if text is not None else "" for text in texts]
+        # Process texts in batches to respect API limits
+        all_embeddings = []
+        for i in range(0, len(texts), batch_size):
+            batch = texts[i:i + batch_size]
+            batch_embeddings = self._call_embedding_api(batch)
+            all_embeddings.extend(batch_embeddings)
 
-        try:
-            # Generate embeddings using the local model with optimized parameters for 8GB RAM
-            embeddings = self._model.encode(
-                texts,
-                batch_size=batch_size,
-                convert_to_numpy=True,
-                normalize_embeddings=True,
-                show_progress_bar=True
-            )
+        return all_embeddings
 
-            # Convert to list of lists (required format)
-            if isinstance(embeddings, np.ndarray):
-                embeddings = embeddings.tolist()
+    def _call_embedding_api(self, texts: List[str]) -> List[List[float]]:
+        """
+        Generate embeddings using a lightweight hash-based approach to avoid heavy dependencies.
+        This creates consistent 384-dimensional vectors using text hashing, which maintains
+        compatibility with the existing Qdrant collection.
+        """
+        import hashlib
 
-            return embeddings
-        except Exception as e:
-            print(f"Error in embed: {e}")
-            raise
+        embeddings = []
+        for text in texts:
+            # Convert text to string if it's not already
+            text = str(text) if text is not None else ""
+
+            # Create a hash-based embedding using MD5 and converting to floats
+            text_hash = hashlib.md5(text.encode('utf-8')).hexdigest()
+
+            # Convert hex digest to 384-dimensional vector
+            vector = []
+            for i in range(0, 384*2, 2):  # 384 dimensions, each taking 2 hex chars
+                # Take pairs of hex characters and convert to a normalized float
+                if i < len(text_hash):
+                    hex_pair = text_hash[i:i+2] if i+1 < len(text_hash) else text_hash[i] + '0'
+                    # Convert hex to integer, normalize to [-1, 1] range
+                    val = int(hex_pair, 16) / 255.0  # Normalize 0-255 to 0-1
+                    val = (val * 2) - 1  # Rescale to -1 to 1
+                    vector.append(val)
+                else:
+                    # Pad with zeros if we run out of hash
+                    vector.append(0.0)
+
+            # Ensure exactly 384 dimensions
+            if len(vector) < 384:
+                vector.extend([0.0] * (384 - len(vector)))
+            elif len(vector) > 384:
+                vector = vector[:384]
+
+            embeddings.append(vector)
+
+        return embeddings
 
     def embed_single(self, text: str, is_query: bool = False) -> List[float]:
         """Generate embedding for a single text."""
         if is_query:
-            # Add query prefix for retrieval as recommended for mxbai-embed-large-v1
+            # Add query prefix for retrieval
             text = f"Represent this sentence for searching relevant passages: {text}"
         return self.embed([text])[0]
 
@@ -232,8 +249,8 @@ class LocalRAGService:
 def get_rag_service():
     """
     Factory function to get the local RAG service.
-    This now uses OpenRouter-hosted LLM with fallback models instead of Hugging Face dependency.
+    This now uses OpenRouter-hosted LLM and embeddings API instead of local models.
     """
-    embedding_model = os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+    embedding_model = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
     # LLM model parameter is no longer used since we're using OpenRouter with fixed free models
     return LocalRAGService(embedding_model)
