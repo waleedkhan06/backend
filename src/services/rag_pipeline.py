@@ -15,8 +15,8 @@ try:
 except ImportError:
     # Fallback configuration if config module is not available
     RAG_CONFIG = {
-        "default_top_k": 5,
-        "max_top_k": 10,
+        "default_top_k": 25,
+        "max_top_k": 30,
         "min_top_k": 1,
         "default_chunk_size": 512,
         "min_chunk_size": 256,
@@ -65,14 +65,18 @@ class RAGPipeline:
 
             if not search_results:
                 # No relevant results found
+                logger.warning(f"No relevant results found for query: {query_text}")
                 response_content = "I couldn't find relevant information in the provided content to answer your question."
                 confidence = 0.0
                 sources = []
             else:
+                # Log retrieval details for debugging
+                logger.info(f"Retrieved {len(search_results)} results for query: {query_text}")
+
                 # Step 3: Build context from search results
                 context_parts = []
                 sources = []
-                for result in search_results:
+                for i, result in enumerate(search_results):
                     payload = result["payload"]
                     chunk_content = payload.get("content", "") if "content" in payload else payload.get("text", "")
                     context_parts.append(chunk_content)
@@ -84,7 +88,14 @@ class RAGPipeline:
                         "metadata": payload
                     })
 
+                    # Log each retrieved chunk with its similarity score for debugging
+                    logger.debug(f"Chunk {i+1}/{len(search_results)} - Score: {result['similarity_score']:.4f} - Content: {chunk_content[:150]}...")
+
                 context = "\n\n".join(context_parts)
+
+                # Log context details for debugging
+                logger.info(f"Built context with {len(context_parts)} chunks, total length: {len(context)} characters")
+                logger.debug(f"Full context sent to model (first 500 chars): {context[:500]}...")
 
                 # Step 4: Generate response using model with context, with error handling
                 try:
@@ -92,6 +103,7 @@ class RAGPipeline:
                         context=context,
                         query=query_text
                     )
+                    logger.info(f"Generated response successfully for query: {query_text[:50]}...")
                 except Exception as gen_error:
                     logger.error(f"Error generating response with AI model: {str(gen_error)}")
                     # Provide a fallback response based on the retrieved context

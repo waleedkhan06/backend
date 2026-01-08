@@ -5,7 +5,7 @@ import re
 
 class QueryRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=2000)
-    book_id: Optional[str] = Field(default="001-ai-robotics-textbook", max_length=255)
+    book_id: Optional[str] = Field(default=None, max_length=255)
     max_results: int = Field(default=5, ge=1, le=20)
 
     @validator('query')

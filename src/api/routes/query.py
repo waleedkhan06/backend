@@ -63,8 +63,59 @@ async def query_book(request: QueryRequest,
         start_operation = time.time()
         timeout_duration = 30  # 30 seconds timeout
 
-        # Embed the query with query prefix for retrieval
-        query_embedding = embedding_service.embed_single(request.query, is_query=True)
+        # Preprocess query to handle question formats better
+        import re
+        processed_query = request.query
+
+        # Check for specific patterns that need enhanced handling
+        original_query_lower = request.query.lower()
+
+        # Special handling for chapter-specific queries like "What is Chapter X.Y about?"
+        chapter_pattern = r'what is chapter (\d+\.\d+) about'
+        chapter_match = re.search(chapter_pattern, original_query_lower)
+
+        if chapter_match:
+            chapter_num = chapter_match.group(1)
+            # Create multiple variations to improve matching
+            processed_query = f"Chapter {chapter_num} {request.query}"
+        else:
+            # Remove common question words and phrases that might interfere with semantic matching
+            # Convert questions like "What are the chapters in Module 4?" to "chapters in Module 4"
+            question_patterns = [
+                (r"What are the\s+", ""),
+                (r"What is the\s+", ""),
+                (r"What is\s+", ""),
+                (r"Tell me about the\s+", ""),
+                (r"Can you tell me about\s+", ""),
+                (r"Explain the\s+", ""),
+                (r"Describe the\s+", ""),
+                (r"Give me information about\s+", ""),
+                (r"Provide details about\s+", ""),
+                (r"How many\s+", ""),
+                (r"List the\s+", ""),
+                (r"Show me the\s+", ""),
+                (r"Find the\s+", ""),
+                (r"\?", ""),  # Remove question marks
+                (r"\.$", ""),  # Remove periods at the end
+            ]
+
+            for pattern, replacement in question_patterns:
+                processed_query = re.sub(pattern, replacement, processed_query, flags=re.IGNORECASE)
+
+            # Trim extra whitespace
+            processed_query = ' '.join(processed_query.split())
+
+        print(f"Original query: {request.query}")
+        print(f"Processed query: {processed_query}")
+
+        # Embed the processed query with query prefix for retrieval
+        query_embedding = embedding_service.embed_single(processed_query, is_query=True)
+
+        # If the processed query is significantly different from the original,
+        # also embed the original query to capture broader semantic meanings
+        original_embedding = None
+        if processed_query != request.query:
+            original_embedding = embedding_service.embed_single(request.query, is_query=True)
 
         # Check if timeout occurred during embedding
         if time.time() - start_operation > timeout_duration:
@@ -72,16 +123,34 @@ async def query_book(request: QueryRequest,
 
         # Prepare filters for Qdrant search
         filters = {}
-        # Use provided book_id or default to "001-ai-robotics-textbook"
-        book_id_to_use = request.book_id if request.book_id else "001-ai-robotics-textbook"
-        filters["book_id"] = book_id_to_use
+        # Use provided book_id if specified, otherwise search all content
+        if request.book_id:
+            filters["book_id"] = request.book_id
+        # If no book_id is provided, filters remains empty to search all content
 
         # Search in Qdrant for relevant chunks with increased top_k for better retrieval
+        # First search with the processed query
         search_results = qdrant_service.search(
             query_vector=query_embedding,
-            top_k=20,  # Increased from 10 to 20 for better retrieval of relevant content
+            top_k=25,  # Increased from 20 to 25 for better retrieval of relevant content
             filters=filters
         )
+
+        # If we have an original embedding, perform a second search with the original query and merge results
+        # This helps capture both reformulated and original semantic meanings
+        if original_embedding is not None:
+            additional_search_results = qdrant_service.search(
+                query_vector=original_embedding,
+                top_k=25,  # Additional results
+                filters=filters
+            )
+
+            # Merge results, avoiding duplicates based on chunk_id
+            existing_ids = {result["id"] for result in search_results}
+            for result in additional_search_results:
+                if result["id"] not in existing_ids:
+                    search_results.append(result)
+                    existing_ids.add(result["id"])
 
         if not search_results:
             # No relevant results found - still try to provide a helpful response
@@ -107,15 +176,21 @@ async def query_book(request: QueryRequest,
 
             # Log retrieved chunks for debugging with similarity scores
             print(f"Retrieved {len(context_parts)} context chunks for query: {request.query}")
+            print(f"Total context length: {len(context)} characters")
             for i, (result, chunk) in enumerate(zip(search_results, context_parts)):
                 similarity_score = result["similarity_score"]
                 print(f"Chunk {i+1} (score: {similarity_score:.4f}): {chunk[:150]}...")  # Log similarity score and more content
+
+            # Log the full context being sent to OpenRouter (first 500 chars)
+            print(f"Context sent to OpenRouter (first 500 chars): {context[:500]}...")
 
             # Generate response using OpenRouter
             response_content = embedding_service.generate_with_context(
                 context=context,
                 query=request.query
             )
+
+            print(f"Final response from OpenRouter: {response_content[:200]}...")
 
             # Calculate confidence based on similarity scores
             avg_similarity = sum(r["similarity_score"] for r in search_results) / len(search_results)
